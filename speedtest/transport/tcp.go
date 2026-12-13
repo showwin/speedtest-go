@@ -401,11 +401,12 @@ func (client *Client) setDeadline(ctx context.Context) error {
 }
 
 func (client *Client) watchContext(ctx context.Context) func() {
+	conn := client.conn
 	done := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = client.conn.Close()
+			_ = conn.Close()
 		case <-done:
 		}
 	}()

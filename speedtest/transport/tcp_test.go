@@ -129,3 +129,34 @@ func startTestTCPServer(t *testing.T, handler func(net.Conn)) (string, func()) {
 		_ = listener.Close()
 	}
 }
+
+type watchedConn struct {
+	net.Conn
+	closed chan<- *watchedConn
+}
+
+func (c *watchedConn) Close() error {
+	c.closed <- c
+	return nil
+}
+
+func TestWatchContextClosesOriginalConnection(t *testing.T) {
+	closed := make(chan *watchedConn, 1)
+	original := &watchedConn{closed: closed}
+	client := &Client{conn: original}
+	ctx, cancel := context.WithCancel(context.Background())
+	stop := client.watchContext(ctx)
+	defer stop()
+
+	// A delayed cancellation must not close a subsequent connection.
+	client.conn = &watchedConn{closed: closed}
+	cancel()
+	select {
+	case got := <-closed:
+		if got != original {
+			t.Fatal("cancellation closed the replacement connection")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancellation did not close the watched connection")
+	}
+}
