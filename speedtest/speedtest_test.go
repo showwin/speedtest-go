@@ -82,3 +82,11 @@ func TestUserAgent(t *testing.T) {
 		}
 	})
 }
+
+func TestItDoesntMutateDefaultHTTPClient(t *testing.T) {
+	transport := http.DefaultClient.Transport
+	_ = New()
+	if transport != http.DefaultClient.Transport {
+		t.Error("http.DefaultClient.Transport has been mutated")
+	}
+}

@@ -230,7 +230,7 @@ func WithUserConfig(userConfig *UserConfig) Option {
 // New creates a new speedtest client.
 func New(opts ...Option) *Speedtest {
 	s := &Speedtest{
-		doer:    http.DefaultClient,
+		doer:    &http.Client{},
 		Manager: NewDataManager(),
 	}
 	// load default config
