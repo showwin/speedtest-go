@@ -18,7 +18,7 @@ import (
 )
 
 type (
-	downloadFunc func(context.Context, *Server, int) error
+	downloadFunc func(context.Context) error
 	uploadFunc   func(context.Context, *Server, int) error
 )
 
@@ -31,6 +31,8 @@ var (
 	ErrConnectTimeout = errors.New("server connect timeout")
 )
 
+const downloadProbeTimeout = time.Second
+
 func (s *Server) MultiDownloadTestContext(ctx context.Context, servers Servers) error {
 	ss := servers.Available()
 	if ss.Len() == 0 {
@@ -42,19 +44,21 @@ func (s *Server) MultiDownloadTestContext(ctx context.Context, servers Servers) 
 	defer cancel()
 	var errorTimes int64 = 0
 	var requestTimes int64 = 0
+	probeCtx, cancelProbe := context.WithTimeout(ctx, downloadProbeTimeout)
 	for i, server := range *ss {
 		if server.ID == s.ID {
 			mainIDIndex = i
 		}
-		sp := server
-		dbg.Printf("Register Download Handler: %s\n", sp.URL)
+		download := server.downloadRequest(probeCtx)
+		dbg.Printf("Register Download Handler: %s\n", server.URL)
 		td = server.Context.RegisterDownloadHandler(func() {
 			atomic.AddInt64(&requestTimes, 1)
-			if err := sp.downloadRequest()(_context, sp, 3); err != nil {
+			if err := download(_context); err != nil {
 				atomic.AddInt64(&errorTimes, 1)
 			}
 		})
 	}
+	cancelProbe()
 	if td == nil {
 		return ErrorUninitializedManager
 	}
@@ -104,12 +108,15 @@ func (s *Server) MultiUploadTestContext(ctx context.Context, servers Servers) er
 
 // DownloadTest executes the test to measure download speed
 func (s *Server) DownloadTest() error {
-	return s.downloadTestContext(context.Background(), s.downloadRequest())
+	return s.DownloadTestContext(context.Background())
 }
 
 // DownloadTestContext executes the test to measure download speed, observing the given context.
 func (s *Server) DownloadTestContext(ctx context.Context) error {
-	return s.downloadTestContext(ctx, s.downloadRequest())
+	probeCtx, cancelProbe := context.WithTimeout(ctx, downloadProbeTimeout)
+	download := s.downloadRequest(probeCtx)
+	cancelProbe()
+	return s.downloadTestContext(ctx, download)
 }
 
 func (s *Server) downloadTestContext(ctx context.Context, downloadRequest downloadFunc) error {
@@ -119,7 +126,7 @@ func (s *Server) downloadTestContext(ctx context.Context, downloadRequest downlo
 	_context, cancel := context.WithCancel(ctx)
 	s.Context.RegisterDownloadHandler(func() {
 		atomic.AddInt64(&requestTimes, 1)
-		if err := downloadRequest(_context, s, 3); err != nil {
+		if err := downloadRequest(_context); err != nil {
 			atomic.AddInt64(&errorTimes, 1)
 		}
 	}).Start(cancel, 0)
@@ -167,11 +174,45 @@ func (s *Server) resolveUploadURL(ctx context.Context) {
 	}
 }
 
-func (s *Server) downloadRequest() downloadFunc {
+func (s *Server) downloadRequest(ctx context.Context) downloadFunc {
+	const sizeIndex = 3
 	if s.Context.config.TestMode == TCPTest {
-		return tcpDownloadRequest
+		return func(ctx context.Context) error {
+			return tcpDownloadRequest(ctx, s, sizeIndex)
+		}
 	}
-	return downloadRequest
+
+	u, err := url.Parse(s.URL)
+	if err != nil {
+		return func(context.Context) error { return err }
+	}
+	u.Path = path.Dir(u.Path)
+	size := dlSizes[sizeIndex]
+	downloadURL := u.JoinPath(fmt.Sprintf("random%dx%d.jpg", size, size)).String()
+	resolvedURL := s.resolveDownloadURL(ctx, downloadURL)
+	return func(ctx context.Context) error {
+		return s.httpDownloadRequest(ctx, resolvedURL)
+	}
+}
+
+func (s *Server) resolveDownloadURL(ctx context.Context, downloadURL string) string {
+	if ctx.Err() != nil {
+		return downloadURL
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, downloadURL, nil)
+	if err != nil {
+		return downloadURL
+	}
+	resp, err := s.Context.doer.Do(req)
+	if err != nil || resp == nil {
+		return downloadURL
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices ||
+		resp.Request == nil || resp.Request.URL == nil {
+		return downloadURL
+	}
+	return resp.Request.URL.String()
 }
 
 func (s *Server) uploadRequest() uploadFunc {
@@ -202,16 +243,9 @@ func (s *Server) uploadTestContext(ctx context.Context, uploadRequest uploadFunc
 	return nil
 }
 
-func downloadRequest(ctx context.Context, s *Server, w int) error {
-	size := dlSizes[w]
-	u, err := url.Parse(s.URL)
-	if err != nil {
-		return err
-	}
-	u.Path = path.Dir(u.Path)
-	xdlURL := u.JoinPath(fmt.Sprintf("random%dx%d.jpg", size, size)).String()
-	dbg.Printf("XdlURL: %s\n", xdlURL)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, xdlURL, nil)
+func (s *Server) httpDownloadRequest(ctx context.Context, downloadURL string) error {
+	dbg.Printf("XdlURL: %s\n", downloadURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
 		return err
 	}
